@@ -1,0 +1,557 @@
+Avec ces choix, je recommande une architecture SQL fondée sur un stock courant publié par lots, une table d'attributions temporaires et un historique d'idempotence permanent.
+
+La règle métier sera :
+
+* Un numéro présent dans le dernier stock externe est indisponible.
+
+* Un numéro attribué par l'API est indisponible tant qu'il n'apparaît pas dans le stock externe.
+
+* Dès qu'il apparaît dans le stock externe, son attribution temporaire est supprimée.
+
+* Si ce numéro disparaît ensuite du stock externe, il redevient disponible.
+
+* Une ancienne clé d'idempotence doit toujours retourner son attribution initiale, même si le numéro est redevenu disponible entre-temps.
+
+Point de conception important : je vais utiliser une table de staging et un identifiant de lot. Le worker charge d'abord un snapshot complet sans bloquer les API, puis publie ce snapshot dans une transaction courte. Le verrou global est pris uniquement pendant la publication et les attributions, pas pendant le téléchargement de la source externe.
+
+### 1\. Schéma SQL final
+
+Je pars sur des numéros au format `CHAR(5)`, de `00000` à `99999`, et une base SQL Server commune aux deux API et au worker.
+
+### 2\. Création des tables
+
+Voici un script de référence pour une base SQL Server neuve.
+
+```sql
+
+/* =========================================================
+   1. TABLE DES CHIFFRES
+   ========================================================= */
+
+CREATE TABLE dbo.Chiffres
+(
+    Chiffre TINYINT NOT NULL
+        CONSTRAINT PK_Chiffres PRIMARY KEY,
+    CONSTRAINT CK_Chiffres CHECK (Chiffre BETWEEN 0 AND 9)
+);
+
+INSERT INTO dbo.Chiffres (Chiffre)
+VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9);
+
+/* =========================================================
+   2. TABLE DES 100 000 NUMEROS POSSIBLES
+   ========================================================= */
+
+CREATE TABLE dbo.NumerosPossibles
+(
+    Numero CHAR(5) NOT NULL
+        CONSTRAINT PK_NumerosPossibles PRIMARY KEY,
+    ChiffreFinal TINYINT NOT NULL
+);
+
+CREATE INDEX IX_NumerosPossibles_ChiffreFinal
+ON dbo.NumerosPossibles (ChiffreFinal, Numero);
+
+INSERT INTO dbo.NumerosPossibles (Numero, ChiffreFinal)
+SELECT
+    CONCAT(
+        D1.Chiffre, D2.Chiffre, D3.Chiffre,
+        D4.Chiffre, D5.Chiffre
+    ),
+    D5.Chiffre
+FROM dbo.Chiffres D1
+CROSS JOIN dbo.Chiffres D2
+CROSS JOIN dbo.Chiffres D3
+CROSS JOIN dbo.Chiffres D4
+CROSS JOIN dbo.Chiffres D5;
+
+/* =========================================================
+   3. LOTS DE DONNEES EXTERNES
+   ========================================================= */
+
+CREATE TABLE dbo.ImportBatch
+(
+    BatchId UNIQUEIDENTIFIER NOT NULL
+        CONSTRAINT PK_ImportBatch PRIMARY KEY,
+
+    NombreAttendu BIGINT NOT NULL,
+    DateCreationUtc DATETIME2(3) NOT NULL
+        CONSTRAINT DF_ImportBatch_Date
+        DEFAULT SYSUTCDATETIME(),
+
+    DatePublicationUtc DATETIME2(3) NULL,
+
+    CONSTRAINT CK_ImportBatch_Nombre
+        CHECK (NombreAttendu >= 0)
+);
+
+CREATE TABLE dbo.NumerosSourceLot
+(
+    BatchId UNIQUEIDENTIFIER NOT NULL,
+    Numero CHAR(5) NOT NULL,
+
+    CONSTRAINT PK_NumerosSourceLot
+        PRIMARY KEY (BatchId, Numero),
+
+    CONSTRAINT FK_NumerosSourceLot_Batch
+        FOREIGN KEY (BatchId)
+        REFERENCES dbo.ImportBatch(BatchId),
+
+    CONSTRAINT CK_NumerosSourceLot_Format
+        CHECK (Numero NOT LIKE '%[^0-9]%')
+);
+
+/* =========================================================
+   4. LOT ACTUELLEMENT PUBLIE
+   ========================================================= */
+
+CREATE TABLE dbo.ImportEtat
+(
+    Id TINYINT NOT NULL
+        CONSTRAINT PK_ImportEtat PRIMARY KEY,
+
+    BatchId UNIQUEIDENTIFIER NULL,
+    DatePublicationUtc DATETIME2(3) NULL,
+
+    CONSTRAINT CK_ImportEtat_Id CHECK (Id = 1)
+);
+
+INSERT INTO dbo.ImportEtat (Id, BatchId)
+VALUES (1, NULL);
+
+/* =========================================================
+   5. NUMEROS ATTRIBUES MAIS PAS ENCORE INTEGRES A LA SOURCE
+   ========================================================= */
+
+CREATE TABLE dbo.NumerosAttribues
+(
+    Numero CHAR(5) NOT NULL
+        CONSTRAINT PK_NumerosAttribues PRIMARY KEY,
+
+    DateAttributionUtc DATETIME2(3) NOT NULL
+        CONSTRAINT DF_NumerosAttribues_Date
+        DEFAULT SYSUTCDATETIME()
+);
+
+/* =========================================================
+   6. IDEMPOTENCE
+   ========================================================= */
+
+CREATE TABLE dbo.NumerosDemandes
+(
+    IdempotenceKey UNIQUEIDENTIFIER NOT NULL
+        CONSTRAINT PK_NumerosDemandes PRIMARY KEY,
+
+    Numero CHAR(5) NOT NULL,
+
+    DateCreationUtc DATETIME2(3) NOT NULL
+        CONSTRAINT DF_NumerosDemandes_Date
+        DEFAULT SYSUTCDATETIME(),
+
+    DateExpirationUtc DATETIME2(3) NOT NULL
+);
+
+CREATE INDEX IX_NumerosDemandes_Numero_Expiration
+ON dbo.NumerosDemandes (Numero, DateExpirationUtc);
+
+/* =========================================================
+   7. COMPTEUR DU CHIFFRE FINAL
+   ========================================================= */
+
+CREATE TABLE dbo.GenerateurEtat
+(
+    Id TINYINT NOT NULL
+        CONSTRAINT PK_GenerateurEtat PRIMARY KEY,
+
+    ProchainChiffre TINYINT NOT NULL,
+
+    CONSTRAINT CK_GenerateurEtat_Id CHECK (Id = 1),
+    CONSTRAINT CK_GenerateurEtat_Chiffre
+        CHECK (ProchainChiffre BETWEEN 0 AND 9)
+);
+
+INSERT INTO dbo.GenerateurEtat (Id, ProchainChiffre)
+VALUES (1, 0);
+```
+
+La table `NumerosPossibles` contient exactement 100 000 valeurs. Elle évite de reconstruire les candidats à chaque demande.
+
+### 3\. Procédure de génération d'un numéro
+
+C'est la procédure appelée par les deux API.
+
+Elle :
+
+* respecte la rotation du dernier chiffre ;
+
+* saute un chiffre si ses numéros sont tous indisponibles ;
+
+* exclut le stock externe courant ;
+
+* exclut les attributions en attente ;
+
+* protège également les numéros associés à des clés d'idempotence encore valides ;
+
+* sérialise les API et le worker avec le même verrou.
+
+```sql
+
+CREATE OR ALTER PROCEDURE dbo.GenererNumero
+    @IdempotenceKey UNIQUEIDENTIFIER,
+    @FenetreIdempotenceJours INT = 7
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    IF @IdempotenceKey IS NULL
+        THROW 50005, 'Cle idempotence obligatoire.', 1;
+
+    IF @FenetreIdempotenceJours < 1
+       OR @FenetreIdempotenceJours > 90
+        THROW 50006, 'Fenetre idempotence invalide.', 1;
+
+    DECLARE
+        @LockResult INT,
+        @Numero CHAR(5),
+        @Chiffre TINYINT,
+        @Depart TINYINT,
+        @Index INT = 0,
+        @DateUtc DATETIME2(3) = SYSUTCDATETIME(),
+        @DateExpiration DATETIME2(3);
+
+    SET @DateExpiration =
+        DATEADD(DAY, @FenetreIdempotenceJours, @DateUtc);
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        /* Verrou commun aux deux API et au worker */
+        EXEC @LockResult = sys.sp_getapplock
+            @Resource = N'GenerateurNumeros',
+            @LockMode = N'Exclusive',
+            @LockOwner = N'Transaction',
+            @LockTimeout = 10000,
+            @DbPrincipal = N'public';
+
+        IF @LockResult < 0
+            THROW 50001, 'Verrou generateur indisponible.', 1;
+
+        /* Recherche d'une demande deja traitee */
+        SELECT
+            @Numero = Numero,
+            @DateExpiration = DateExpirationUtc
+        FROM dbo.NumerosDemandes
+        WHERE IdempotenceKey = @IdempotenceKey;
+
+        IF @Numero IS NOT NULL
+        BEGIN
+            IF @DateExpiration <= @DateUtc
+                THROW 50004, 'Cle idempotence expiree.', 1;
+
+            COMMIT TRANSACTION;
+
+            SELECT @Numero AS Numero;
+            RETURN;
+        END;
+
+        /* Point de depart de la rotation */
+        SELECT @Depart = ProchainChiffre
+        FROM dbo.GenerateurEtat
+        WHERE Id = 1;
+
+        /* Parcours cyclique des 10 derniers chiffres */
+        WHILE @Index < 10
+        BEGIN
+            SET @Chiffre = (@Depart + @Index) % 10;
+            SET @Numero = NULL;
+
+            SELECT TOP (1)
+                @Numero = P.Numero
+            FROM dbo.NumerosPossibles P
+            WHERE P.ChiffreFinal = @Chiffre
+
+              /* Exclusion du stock externe publie */
+              AND NOT EXISTS
+              (
+                  SELECT 1
+                  FROM dbo.ImportEtat E
+                  INNER JOIN dbo.NumerosSourceLot S
+                      ON S.BatchId = E.BatchId
+                  WHERE E.Id = 1
+                    AND S.Numero = P.Numero
+              )
+
+              /* Exclusion des attributions en attente */
+              AND NOT EXISTS
+              (
+                  SELECT 1
+                  FROM dbo.NumerosAttribues A
+                  WHERE A.Numero = P.Numero
+              )
+
+              /* Protection contre une reutilisation prematuree */
+              AND NOT EXISTS
+              (
+                  SELECT 1
+                  FROM dbo.NumerosDemandes D
+                  WHERE D.Numero = P.Numero
+                    AND D.DateExpirationUtc > @DateUtc
+              )
+            ORDER BY NEWID();
+
+            IF @Numero IS NOT NULL
+            BEGIN
+                /* Reservation */
+                INSERT INTO dbo.NumerosAttribues
+                    (Numero, DateAttributionUtc)
+                VALUES
+                    (@Numero, @DateUtc);
+
+                /* Historique d'idempotence */
+                INSERT INTO dbo.NumerosDemandes
+                (
+                    IdempotenceKey,
+                    Numero,
+                    DateCreationUtc,
+                    DateExpirationUtc
+                )
+                VALUES
+                (
+                    @IdempotenceKey,
+                    @Numero,
+                    @DateUtc,
+                    @DateExpiration
+                );
+
+                /* Prochain chiffre */
+                UPDATE dbo.GenerateurEtat
+                SET ProchainChiffre = (@Chiffre + 1) % 10
+                WHERE Id = 1;
+
+                COMMIT TRANSACTION;
+
+                SELECT @Numero AS Numero;
+                RETURN;
+            END;
+
+            SET @Index = @Index + 1;
+        END;
+
+        THROW 50003, 'Aucun numero disponible.', 1;
+
+    END TRY
+    BEGIN CATCH
+        IF XACT_STATE() <> 0
+            ROLLBACK TRANSACTION;
+
+        THROW;
+    END CATCH;
+END;
+```
+
+Pourquoi ne pas avoir une table permanente des chiffres épuisés ?
+
+Parce que votre stock change. Un chiffre qui ne possède aucun numéro disponible aujourd'hui peut en avoir de nouveau demain après un rafraîchissement. Il faut donc recalculer la disponibilité à chaque demande.
+
+### 4\. Procédure de publication du nouveau stock
+
+Le worker fonctionne en deux étapes :
+
+* Il crée un lot avec le nombre de numéros attendu.
+
+* Il charge toutes les lignes dans `NumerosSourceLot`.
+
+* Il appelle `dbo.PublierNouveauStock`.
+
+La procédure vérifie que le chargement est complet avant de publier le lot.
+
+```sql
+
+CREATE OR ALTER PROCEDURE dbo.PublierNouveauStock
+    @BatchId UNIQUEIDENTIFIER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE
+        @LockResult INT,
+        @NombreAttendu BIGINT,
+        @NombreCharge BIGINT,
+        @BatchActuel UNIQUEIDENTIFIER;
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        /* Meme verrou que le generateur */
+        EXEC @LockResult = sys.sp_getapplock
+            @Resource = N'GenerateurNumeros',
+            @LockMode = N'Exclusive',
+            @LockOwner = N'Transaction',
+            @LockTimeout = 30000,
+            @DbPrincipal = N'public';
+
+        IF @LockResult < 0
+            THROW 50001, 'Verrou generateur indisponible.', 1;
+
+        SELECT
+            @NombreAttendu = NombreAttendu,
+            @BatchActuel = NULL
+        FROM dbo.ImportBatch
+        WHERE BatchId = @BatchId
+          AND DatePublicationUtc IS NULL;
+
+        IF @NombreAttendu IS NULL
+            THROW 50010, 'Lot inexistant ou deja publie.', 1;
+
+        SELECT @NombreCharge = COUNT_BIG(*)
+        FROM dbo.NumerosSourceLot
+        WHERE BatchId = @BatchId;
+
+        IF @NombreCharge <> @NombreAttendu
+            THROW 50011, 'Chargement incomplet du lot.', 1;
+
+        /* Publication du nouveau snapshot */
+        UPDATE dbo.ImportEtat
+        SET
+            BatchId = @BatchId,
+            DatePublicationUtc = SYSUTCDATETIME()
+        WHERE Id = 1;
+
+        UPDATE dbo.ImportBatch
+        SET DatePublicationUtc = SYSUTCDATETIME()
+        WHERE BatchId = @BatchId;
+
+        /*
+          Les numeros attribues qui figurent maintenant
+          dans la source externe ne sont plus en attente.
+        */
+        DELETE A
+        FROM dbo.NumerosAttribues A
+        INNER JOIN dbo.NumerosSourceLot S
+            ON S.Numero = A.Numero
+        WHERE S.BatchId = @BatchId;
+
+        COMMIT TRANSACTION;
+
+        SELECT
+            @BatchId AS BatchPublie,
+            @NombreCharge AS NombreNumeros,
+            SYSUTCDATETIME() AS DatePublicationUtc;
+
+    END TRY
+    BEGIN CATCH
+        IF XACT_STATE() <> 0
+            ROLLBACK TRANSACTION;
+
+        THROW;
+    END CATCH;
+END;
+```
+
+### 5\. Exemple d'utilisation par le worker
+
+Le worker génère un GUID pour chaque snapshot complet, puis charge le contenu.
+
+```sql
+
+DECLARE @BatchId UNIQUEIDENTIFIER = NEWID();
+
+/* Nombre total fourni par la source */
+INSERT INTO dbo.ImportBatch
+(
+    BatchId,
+    NombreAttendu
+)
+VALUES
+(
+    @BatchId,
+    50000
+);
+
+/*
+  Le worker effectue ici son SqlBulkCopy
+  dans dbo.NumerosSourceLot avec ce BatchId.
+*/
+
+/* Une fois le chargement complet */
+EXEC dbo.PublierNouveauStock
+    @BatchId = @BatchId;
+```
+
+Le nombre `50000` est ici un exemple : le worker doit renseigner le nombre exact reçu de sa source.
+
+### 6\. Les précautions importantes
+
+### A. Idempotence et réutilisation
+
+J'ai volontairement ajouté une fenêtre d'idempotence de 7 jours.
+
+C'est important : puisque vous autorisez la réutilisation d'un numéro, une ancienne clé ne doit pas pouvoir retourner indéfiniment un numéro qui aurait depuis été attribué à quelqu'un d'autre.
+
+* Pendant 7 jours, le numéro reste protégé contre une nouvelle attribution, même s'il est supprimé de `NumerosAttribues`.
+
+* Après 7 jours, il peut redevenir disponible si la source ne le contient plus.
+
+* L'ancienne clé reste enregistrée, mais une nouvelle utilisation de cette clé retourne une erreur `50004`.
+
+Vous pouvez augmenter la durée à 14 ou 30 jours selon les délais de reprise de vos clients.
+
+### B. Le worker doit importer un snapshot réellement complet
+
+Ne publiez jamais un lot si la source externe n'a pas terminé son extraction.
+
+Le nombre de lignes attendu protège contre un chargement tronqué, mais le worker doit également s'assurer que la source lui a bien fourni un snapshot complet et cohérent.
+
+### C. Nettoyage des anciens lots
+
+Les lots précédents peuvent être supprimés après publication et après une période de sécurité, en excluant toujours le lot actif.
+
+Ne supprimez jamais le lot actuellement référencé par `ImportEtat`.
+
+### D. Index et performance
+
+Les index principaux sont déjà définis dans le schéma :
+
+* `NumerosPossibles(ChiffreFinal, Numero)`
+
+* `NumerosSourceLot(BatchId, Numero)`
+
+* `NumerosAttribues(Numero)`
+
+* `NumerosDemandes(Numero, DateExpirationUtc)`
+
+À 1 000 attributions par jour, ce modèle est raisonnable. `ORDER BY NEWID()` est simple mais peut devenir coûteux si le stock disponible diminue fortement ; il faudra mesurer les performances lorsque le stock sera proche de l'épuisement.
+
+### 7\. Architecture finale
+
+Deux API ASP.NET Core
+
+Derrière les deux ARR et le load balancer
+
+dbo.GenererNumero
+
+Verrou transactionnel global · Idempotence · Attribution
+
+SQL Server FCI
+
+Stock courant + Attributions + Historique + Compteur
+
+Worker indépendant
+
+Import complet → Staging → dbo.PublierNouveauStock
+
+Source externe
+
+Snapshot complet périodique
+
+### 8\. Trois points à ne pas oublier avant la production
+
+* Droits SQL : les API doivent pouvoir exécuter `GenererNumero`, et le worker `PublierNouveauStock`. Évitez de leur donner des droits directs de modification sur les tables métier.
+
+* Worker unique : même si vous avez prévu une seule instance, gardez le verrou SQL dans la procédure de publication. Il protège aussi contre un lancement accidentel en double.
+
+* Basculement FCI : après une erreur de connexion, le worker doit pouvoir reprendre avec le même `BatchId`, et le client API avec la même clé d'idempotence.
+
+Une dernière question métier importante : votre source externe peut-elle contenir des doublons ou des numéros invalides ? Je recommande de rejeter tout snapshot invalide avant publication, plutôt que de publier un stock partiel ou incohérent.
