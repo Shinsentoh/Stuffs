@@ -1,0 +1,157 @@
+Voici le schéma global du fonctionnement, avec les trois acteurs : l'API, le worker quotidien et le troisième service qui libère les numéros après 90 jours.
+
+### 1\. Architecture générale
+
+```mermaid
+flowchart TB
+    C[Client] --> LB[Load Balancer]
+    LB --> ARR[IIS ARR]
+    ARR --> API1[API serveur 1]
+    ARR --> API2[API serveur 2]
+
+    API1 --> DB[(SQL Server FCI)]
+    API2 --> DB
+
+    W[Worker quotidien] --> EXT[API source externe]
+    W --> DB
+
+    T[3e service] --> EXT
+
+    subgraph DB
+      B[NumerosPossibles]
+      S[NumerosSourceLot]
+      I[ImportBatch]
+      E[ImportEtat]
+      A[NumerosAttribues]
+      G[GenerateurEtat]
+    end
+```
+
+Les deux serveurs API utilisent la même base SQL. Le worker et le troisième service interviennent indépendamment de l'API.
+
+### 2\. Fonctionnement lors d'une demande API
+
+À chaque demande client
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant API as API (serveur 1 ou 2)
+    participant SQL as SQL Server
+
+    C->>API: Demande un numéro pour DomainId
+    API->>SQL: Début transaction
+    API->>SQL: Verrou du DomainId
+    API->>SQL: Vérification clé d'idempotence
+    API->>SQL: Recherche numéro disponible
+    Note over SQL: Exclut le stock source actif<br/>et les numéros attribués
+    API->>SQL: Insère dans NumerosAttribues
+    API->>SQL: Met à jour GenerateurEtat
+    API->>SQL: Commit
+    API-->>C: Retourne le numéro
+```
+
+La recherche est effectuée dans les 100 000 numéros possibles (`00000` à `99999`), en tenant compte du domaine et du chiffre final à privilégier.
+
+### 3\. Fonctionnement du worker une fois par jour et par domaine
+
+Une exécution quotidienne
+
+Le worker traite les domaines les uns après les autres.
+
+```mermaid
+sequenceDiagram
+    participant W as Worker
+    participant EXT as API source externe
+    participant SQL as SQL Server
+
+    loop Chaque domaine actif
+        W->>EXT: Récupère le snapshot complet du domaine
+        EXT-->>W: Liste complète des numéros
+        W->>SQL: Crée un ImportBatch
+        W->>SQL: Charge NumerosSourceLot (nouveau BatchId)
+        Note over SQL: L'ancien lot reste actif
+        W->>SQL: PublierNouveauStock(DomainId, BatchId)
+        Note over SQL: Verrou du domaine
+        SQL->>SQL: Vérifie que le lot est complet
+        SQL->>SQL: Bascule ImportEtat vers le nouveau lot
+        SQL->>SQL: Supprime les attributions présentes dans la source
+        SQL-->>W: Publication validée
+    end
+```
+
+Point important : les numéros sont d'abord chargés dans `NumerosSourceLot` avec un nouveau `BatchId`. Ils ne deviennent visibles par l'API qu'au moment où `ImportEtat` bascule vers ce lot.
+
+### 4\. Le troisième service libère un numéro après 90 jours
+
+Ce traitement est indépendant du worker quotidien. Il peut arriver à n'importe quel moment.
+
+Prenons le numéro `12345`.
+
+```mermaid
+sequenceDiagram
+    participant API as API de génération
+    participant SQL as SQL Server
+    participant W as Worker quotidien
+    participant EXT as Source externe
+    participant T as 3e service
+
+    API->>SQL: Attribue 12345
+    Note over SQL: NumerosAttribues contient 12345
+
+    W->>EXT: Import quotidien
+    EXT-->>W: Snapshot contenant 12345
+    W->>SQL: Publie le snapshot
+    SQL->>SQL: Supprime 12345 de NumerosAttribues
+
+    Note over T,EXT: Environ 90 jours plus tard
+    T->>EXT: Libère 12345
+    Note over EXT: 12345 disparaît de la source
+
+    W->>EXT: Import quotidien suivant
+    EXT-->>W: Snapshot sans 12345
+    W->>SQL: Publie le nouveau snapshot
+
+    Note over SQL: 12345 absent de la source active<br/>et absent de NumerosAttribues
+    API->>SQL: Nouvelle demande
+    SQL-->>API: 12345 peut être réattribué
+```
+
+### 5\. Cycle de vie d'un numéro
+
+### 12345
+
+* Disponible
+
+    Le numéro n'est ni dans la source active ni dans `NumerosAttribues`.
+
+* Attribué par l'API
+
+    Il est enregistré dans `NumerosAttribues`, avec sa clé d'idempotence.
+
+* Repris par la source externe
+
+    Le worker le retrouve dans le snapshot quotidien et supprime sa ligne de `NumerosAttribues`.
+
+* Libéré par le troisième service
+
+    Après environ 90 jours, le troisième service le retire de la source externe.
+
+* À nouveau disponible
+
+    Le worker constate son absence dans le nouveau snapshot. Il peut être sélectionné par l'API.
+
+### 6\. Les règles importantes à respecter
+
+| Règle                                                                | Pourquoi ?                                 |
+| -------------------------------------------------------------------- | ------------------------------------------ |
+| Un snapshot complet par domaine chaque jour                          | Ne pas travailler avec un stock partiel    |
+| Un nouveau BatchId à chaque import                                   | Préparer sans perturber le stock actif     |
+| Publication transactionnelle                                         | Éviter un stock intermédiaire              |
+| Même verrou SQL pour API et worker                                   | Éviter les conflits pendant la publication |
+| Ne supprimer que les attributions présentes dans le nouveau snapshot | Confirmer la prise en compte par la source |
+| Nettoyer les anciens lots après publication                          | Éviter que la table grossisse indéfiniment |
+
+Une dernière précaution importante : la suppression d'une attribution lorsque le numéro apparaît dans la source suppose que sa présence confirme bien une prise en compte définitive. Il faut également s'assurer que le snapshot quotidien n'est pas ancien ou incohérent par rapport aux opérations de la source.
+
+Et concernant l'idempotence : la clé est supprimée avec l'attribution. Une répétition tardive de la même requête peut donc obtenir un autre numéro. C'est le compromis à accepter avec cette conception sans table d'historique.
